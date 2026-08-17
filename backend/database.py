@@ -21,6 +21,12 @@ def init_db():
             patient_id TEXT,
             updated_at TEXT NOT NULL
         )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+            roles TEXT, user_id TEXT, patient_id TEXT,
+            type TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,
+            read INTEGER NOT NULL DEFAULT 0
+        )""")
         # A small, realistic default unit for the demo. Existing data is never overwritten.
         if con.execute("SELECT COUNT(*) FROM icu_beds").fetchone()[0] == 0:
             now = datetime.now(timezone.utc).isoformat()
@@ -93,6 +99,81 @@ def update_bed(bed_id, status, patient_id=None):
     if changed == 0:
         return None
     return get_bed(bed_id)
+
+
+def add_notification(type, title, message, roles=None, user_id=None, patient_id=None):
+    """Create a notification. Target it with `roles` (list of role names), a specific
+    `user_id`, or a `patient_id` (delivered to that patient plus staff with queue access).
+    Leaving all three unset broadcasts to every authenticated user."""
+    created_at = datetime.now(timezone.utc).isoformat()
+    roles_csv = ",".join(roles) if roles else None
+    with sqlite3.connect(DB_PATH) as con:
+        cursor = con.execute(
+            "INSERT INTO notifications(created_at, roles, user_id, patient_id, type, title, message, read) "
+            "VALUES (?,?,?,?,?,?,?,0)",
+            (created_at, roles_csv, user_id, patient_id, type, title, message),
+        )
+    return {
+        "id": cursor.lastrowid, "created_at": created_at, "roles": roles or [], "user_id": user_id,
+        "patient_id": patient_id, "type": type, "title": title, "message": message, "read": False,
+    }
+
+
+def _notification_row(row):
+    keys = ("id", "created_at", "roles", "user_id", "patient_id", "type", "title", "message", "read")
+    record = dict(zip(keys, row))
+    record["roles"] = record["roles"].split(",") if record["roles"] else []
+    record["read"] = bool(record["read"])
+    return record
+
+
+def get_notifications(role=None, user_id=None, patient_id=None, unread_only=False, limit=50):
+    """Return notifications visible to a user: broadcasts (no targeting), notifications
+    aimed at their role, their user_id, or (for patients) their patient_id."""
+    clauses = ["(roles IS NULL AND user_id IS NULL AND patient_id IS NULL)"]
+    params = []
+    if role:
+        clauses.append("roles LIKE ?")
+        params.append(f"%{role}%")
+    if user_id:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if patient_id:
+        clauses.append("patient_id = ?")
+        params.append(patient_id)
+    query = f"SELECT id, created_at, roles, user_id, patient_id, type, title, message, read FROM notifications WHERE ({' OR '.join(clauses)})"
+    if unread_only:
+        query += " AND read = 0"
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    with sqlite3.connect(DB_PATH) as con:
+        rows = con.execute(query, params).fetchall()
+    return [_notification_row(row) for row in rows]
+
+
+def mark_notification_read(notification_id):
+    with sqlite3.connect(DB_PATH) as con:
+        cursor = con.execute("UPDATE notifications SET read = 1 WHERE id = ?", (notification_id,))
+        changed = cursor.rowcount
+    return changed > 0
+
+
+def mark_all_notifications_read(role=None, user_id=None, patient_id=None):
+    clauses = ["(roles IS NULL AND user_id IS NULL AND patient_id IS NULL)"]
+    params = []
+    if role:
+        clauses.append("roles LIKE ?")
+        params.append(f"%{role}%")
+    if user_id:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if patient_id:
+        clauses.append("patient_id = ?")
+        params.append(patient_id)
+    query = f"UPDATE notifications SET read = 1 WHERE ({' OR '.join(clauses)}) AND read = 0"
+    with sqlite3.connect(DB_PATH) as con:
+        cursor = con.execute(query, params)
+        return cursor.rowcount
 
 
 def capacity_summary():
