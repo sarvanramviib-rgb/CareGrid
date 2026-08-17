@@ -5,7 +5,8 @@ from typing import Any, List
 from .scoring import rank_patients, detect_near_ties, WEIGHTS, WAIT_REFERENCE_MIN, NEAR_TIE_THRESHOLD
 from .simulation import run_demo, seed_patients, SESSION
 from .database import (init_db, add_event, get_events, get_patients, save_ranked_patients,
-                       get_beds, get_bed, update_bed, capacity_summary)
+                       get_beds, get_bed, update_bed, capacity_summary,
+                       add_notification, get_notifications, mark_notification_read, mark_all_notifications_read)
 from .audit import audit_event
 from .data_loader import dataset_summary
 from .ml.model_service import (FeatureValidationError, feature_importance, predict, predict_outcome_risk,
@@ -155,9 +156,23 @@ def arbitration_rank(patients: List[ArbitrationPatient], user: dict = Depends(re
                                   {"patient_a": tie["patient_a"], "patient_b": tie["patient_b"], "score_difference": tie["score_difference"]}, reason="Scores differ by less than 1.0"))
             add_event(audit_event("TIE_BREAK_APPLIED", f"{tie['winner']} ranked above {tie['loser']}.", tie,
                                   patient_id=tie["winner"], reason=tie["tie_break_reason"]))
+            notify_staff("NEAR_TIE", "Near-tie requires review",
+                         f"{tie['patient_a']} and {tie['patient_b']} are within {tie['score_difference']} points; "
+                         f"tie-break applied: {tie['tie_break_reason']}.", roles=["DOCTOR", "SUPER_ADMIN"])
         return result
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+STAFF_ROLES = ["DOCTOR", "NURSE", "ATTENDER", "SUPER_ADMIN"]
+
+
+def notify_staff(type, title, message, roles=None):
+    return add_notification(type, title, message, roles=roles or STAFF_ROLES)
+
+
+def notify_patient(patient_id, type, title, message):
+    return add_notification(type, title, message, patient_id=patient_id)
 
 
 def record_rank_changes(previous, ranked, reason="Queue recalculated"):
@@ -168,6 +183,12 @@ def record_rank_changes(previous, ranked, reason="Queue recalculated"):
             add_event(audit_event("PATIENT_RANK_CHANGED", f"{row['patient_id']} moved from rank {old_rank} to {row['rank']}.",
                                   patient_id=row["patient_id"], previous_state={"rank": old_rank},
                                   new_state={"rank": row["rank"]}, reason=reason))
+            if row["rank"] < old_rank:
+                notify_staff("RANK_CHANGED", "Priority queue updated",
+                             f"{row['patient_id']} moved up to rank #{row['rank']} (from #{old_rank}).",
+                             roles=["DOCTOR", "NURSE", "SUPER_ADMIN"])
+            notify_patient(row["patient_id"], "RANK_CHANGED", "Your queue position changed",
+                           f"Your position in the ICU priority queue is now #{row['rank']}.")
 
 
 def ranked_queue():
@@ -203,6 +224,31 @@ def logout(user: dict = Depends(current_user), authorization: str | None = Heade
 @app.get("/api/auth/me")
 def me(user: dict = Depends(current_user)):
     return {"user": user}
+
+@app.get("/notifications")
+@app.get("/api/notifications")
+def notifications(unread_only: bool = Query(False), limit: int = Query(50, ge=1, le=200), user: dict = Depends(current_user)):
+    items = get_notifications(role=user["role"], user_id=user.get("user_id"), patient_id=user.get("patient_id"),
+                              unread_only=unread_only, limit=limit)
+    unread_count = len(get_notifications(role=user["role"], user_id=user.get("user_id"), patient_id=user.get("patient_id"),
+                                         unread_only=True, limit=200))
+    return {"notifications": items, "unread_count": unread_count}
+
+
+@app.post("/notifications/{notification_id}/read")
+@app.post("/api/notifications/{notification_id}/read")
+def read_notification(notification_id: int, user: dict = Depends(current_user)):
+    if not mark_notification_read(notification_id):
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return {"marked_read": True}
+
+
+@app.post("/notifications/read-all")
+@app.post("/api/notifications/read-all")
+def read_all_notifications(user: dict = Depends(current_user)):
+    count = mark_all_notifications_read(role=user["role"], user_id=user.get("user_id"), patient_id=user.get("patient_id"))
+    return {"marked_read": count}
+
 
 @app.get("/admin/overview")
 @app.get("/api/admin/overview")
@@ -288,6 +334,7 @@ def create_patient(patient: Patient):
     save_ranked_patients(ranked)
     add_event(audit_event("PATIENT_ADDED", f"{patient.patient_id} entered the ICU queue.", patient.model_dump(),
                           patient_id=patient.patient_id, new_state={"rank": next(x["rank"] for x in ranked if x["patient_id"] == patient.patient_id)}, reason="Simulation or clinician queue update"))
+    notify_staff("PATIENT_ADDED", "New patient in queue", f"{patient.patient_id} entered the ICU priority queue.")
     return {"patients": ranked}
 
 @app.put("/api/patients/{patient_id}")
@@ -363,9 +410,13 @@ def simulation_next(user: dict = Depends(require_roles("DOCTOR", "SUPER_ADMIN"))
         add_event(audit_event(event["event_type"], event["description"], patient_id=patient["patient_id"], new_state={"queue_size": len(SESSION.active)}, reason="Synthetic demo arrival"))
         ranked = SESSION.ranking()
         add_event(audit_event("QUEUE_RECALCULATED", "Priority queue recalculated after patient arrival.", {"patient_count": len(SESSION.active)}, reason="Synthetic demo arrival"))
+        notify_staff("PATIENT_ADDED", "New patient in simulation queue", f"{patient['patient_id']} entered the ICU priority queue.")
         for tie in ranked["near_ties"]:
             add_event(audit_event("NEAR_TIE_DETECTED", f"Near-tie detected between {tie['patient_a']} and {tie['patient_b']}.", tie, reason="Scores differ by less than 1.0"))
             add_event(audit_event("TIE_BREAK_APPLIED", f"{tie['winner']} ranked above {tie['loser']}.", tie, patient_id=tie["winner"], reason=tie["tie_break_reason"]))
+            notify_staff("NEAR_TIE", "Near-tie requires review",
+                         f"{tie['patient_a']} and {tie['patient_b']} are within threshold; tie-break applied: {tie['tie_break_reason']}.",
+                         roles=["DOCTOR", "SUPER_ADMIN"])
     elif SESSION.cursor == len(demo):
         bed = next((item for item in get_beds() if item["status"] == "OCCUPIED"), None)
         if bed:
@@ -457,6 +508,8 @@ def release_bed(bed_id: str, user: dict = Depends(require_roles("NURSE", "ATTEND
     ranked_queue()  # Recalculate recommendations only; never allocate a patient automatically.
     refresh_event = audit_event("QUEUE_RECALCULATED", "Priority queue refreshed after ICU bed availability changed.", {"bed_id": bed_id, "patient_count": len(get_patients())})
     add_event(refresh_event)
+    notify_staff("BED_AVAILABLE", "ICU bed available", f"{bed_id} is now available; the priority queue has been refreshed.",
+                 roles=["ATTENDER", "NURSE", "DOCTOR", "SUPER_ADMIN"])
     return bed_response(updated, event, queue_refreshed=True)
 
 
